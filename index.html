@@ -6,7 +6,7 @@
 <section class="panel stats"><div><div class="label">Route length</div><div class="stat" id="total">—</div></div><div><div class="label">Along route</div><div class="stat" id="along">—</div></div><div><div class="label">Remaining</div><div class="stat" id="remaining">—</div></div><div><div class="label">GPS accuracy</div><div class="stat" id="accuracy">—</div></div><div><div class="label">Off route</div><div class="stat" id="off">—</div></div><div><div class="label">GPS altitude</div><div class="stat" id="altitude">—</div></div></section>
 <section class="panel"><h2>Route map</h2><canvas id="map" aria-label="North-up route and offline terrain"></canvas><div class="notice" id="coverage"></div><div class="toolbar"><button class="primary" id="gps">Start GPS</button><button id="locate">Centre on me</button><button id="fit">Full route</button><button id="plus" aria-label="Zoom in">+</button><button id="minus" aria-label="Zoom out">−</button></div><p class="notice" id="gpsstatus">GPS runs while the app is open. No background tracking.</p><p class="notice">North up · Purple route · Dashed tracks and paths · Blue waterways. Gaps are not joined.</p>
 <small>Terrain via Mapzen / AWS, © Commonwealth of Australia (Geoscience Australia) 2017, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, SRTM. Features via VersaTiles © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> (ODbL).</small></section>
-<section class="panel"><h2>Offline maps · v3</h2>
+<section class="panel"><h2>Offline maps · updating…</h2>
 <select id="area" aria-label="Download area"></select>
 <div id="count" class="notice"></div><progress id="meter" value="0" max="1"></progress>
 <div class="toolbar"><button class="primary" id="saveMap" disabled>Download maps</button><button id="preview" disabled>View detail</button><button id="removeMap" disabled>Delete maps</button></div>
@@ -58,7 +58,11 @@ map.addEventListener('pointermove',e=>{
 });
 for(const event of ['pointerup','pointercancel','lostpointercapture'])map.addEventListener(event,e=>fingers.delete(e.pointerId));
 map.addEventListener('wheel',e=>{e.preventDefault();scale=Math.max(1e-7,Math.min(8,scale*(e.deltaY<0?1.3:1/1.3)));drawMap()},{passive:false});window.addEventListener('resize',()=>{drawMap();drawProfile()});
-</script><script src="./codec.js"></script><script src="./vectors.js"></script><script src="./topo.js"></script><script>
+</script><script src="./codec.js?v=4"></script><script src="./vectors.js?v=4"></script><script src="./topo.js?v=4"></script><script>
 try{let raw=localStorage.getItem(key);if(raw){loadData(JSON.parse(raw));$('status').textContent='Saved route restored from this device.'}else {render();topo.reset()}}catch(e){$('status').textContent='Could not restore route; re-import GPX.';render()}
-if('serviceWorker' in navigator){navigator.serviceWorker.register('./sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('offline').textContent='App cached'}).catch(()=>{$('offline').textContent='Offline setup failed'})}else $('offline').textContent='Offline unavailable';
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.addEventListener('message',e=>{
+   if(e.data==='alps-version'&&e.ports[0])e.ports[0].postMessage(4);
+ });
+ navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).then(()=>navigator.serviceWorker.ready).then(()=>{$('offline').textContent='App cached'}).catch(()=>{$('offline').textContent='Offline setup failed'})}else $('offline').textContent='Offline unavailable';
 </script></body></html>

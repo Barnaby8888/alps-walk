@@ -1,6 +1,11 @@
 'use strict';
 const topo = (() => {
   const area=$('area'), save=$('saveMap'), remove=$('removeMap'), info=$('message');
+  if(typeof featureReader!=='function'||typeof MapCodec==='undefined'){
+    info.textContent='Map files missing. Reopen online to finish updating.';
+    throw Error('Missing map libraries');
+  }
+  area.closest('section').querySelector('h2').textContent='Offline maps · v4';
   const store='alps-topography-1', prefix=new URL('./offline-tiles/',location.href).href;
   const saved=new Set(), loaded=new Map(), pending=new Set();
   const world=()=>2*Math.PI*radius(), size=z=>world()/2**z;
@@ -113,7 +118,7 @@ const topo = (() => {
     running=true;controller=new AbortController();update();
     const signal=controller.signal;
     navigator.storage?.persist?.().catch(()=>{});
-    let failure='',retrying=false,stage='Reading the feature index',last=Date.now();
+    let issue='',failure='',retrying=false,stage='Reading the feature index',last=Date.now();
     function progress(){
       const remaining=plan.filter(k=>!ready(k)).length;
       const seconds=Math.floor((Date.now()-last)/1000);
@@ -123,6 +128,7 @@ const topo = (() => {
     const timer=setInterval(progress,1000);
     function problem(e){
       if(signal.aborted)return;
+      issue=e.name==='AbortError'?'Request timed out':String(e.message||e).slice(0,100);
       if(e.name==='QuotaExceededError')failure='Storage full';
       else if(!navigator.onLine)failure='Offline';
       else if(String(e).includes('429'))failure='Server is busy. Try later';
@@ -159,7 +165,7 @@ const topo = (() => {
     }finally{
       clearInterval(timer);running=false;update();redraw();
       info.textContent=plan.every(ready)?'Download complete. Reopen in aeroplane mode to check.':
-        (failure||(signal.aborted?'Paused':'Some areas are missing'))+'. Progress saved. Resume to download only missing areas.';
+        (failure||(signal.aborted?'Paused':'Some areas are missing. '+issue))+'. Progress saved. Resume to download only missing areas.';
     }
   };
 
