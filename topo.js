@@ -23,7 +23,7 @@ const topo = (() => {
         const pad=2000/Math.min(ground(prev[1]),ground(next[1]))+251;
         for(let i=0;i<=steps;i++){
           const u=world()/2+prev[0]+dx*i/steps, v=world()/2-prev[1]-dy*i/steps;
-          for(const z of [8,10,11,12]){
+          for(const z of [8,10,12,14]){
             const side=size(z);
             for(let x=Math.floor((u-pad)/side);x<=Math.floor((u+pad)/side);x++)
               for(let y=Math.floor((v-pad)/side);y<=Math.floor((v+pad)/side);y++)
@@ -35,11 +35,16 @@ const topo = (() => {
     }
     return [...keys];
   }
-  const features=k=>k.startsWith('11/');
+  const features=k=>k.startsWith('14/');
+  function legacy(k){
+    const [,x,y]=k.split('/').map(Number);
+    return keyOf(11,x>>3,y>>3);
+  }
+  const ready=k=>saved.has(k)||(features(k)&&saved.has(legacy(k)));
   function update(){
     let maps=0,terrain=0,details=0;
     for(const k of plan){
-      if(features(k)){maps++;if(saved.has(k))details++}
+      if(features(k)){maps++;if(ready(k))details++}
       else if(saved.has(k))terrain++;
     }
     const done=terrain+details;
@@ -81,38 +86,6 @@ const topo = (() => {
     await caches.delete(store);await open();info.textContent='Maps deleted.';
   };
 
-  // Store only the geometry and labels needed for the map.
-  async function osm(x,y,signal){
-    const side=size(11), north=world()/2-y*side, west=x*side-world()/2;
-    const box=[latitude(north-side),west/radius()/rad,latitude(north),(west+side)/radius()/rad].map(v=>v.toFixed(7)).join(',');
-    const query='[out:json][timeout:40][bbox:'+box+'];('+
-      'way[highway~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|track|bridleway|path|footway|cycleway|steps)$"];'+
-      'way[waterway~"^(river|stream|creek|canal)$"];way[natural=water];'+
-      'node[place][name];node[natural~"^(peak|saddle|spring)$"][name];node[tourism~"^(alpine_hut|wilderness_hut|camp_site)$"][name];);out body geom('+box+');';
-    let data;
-    for(let attempt=0;attempt<3;attempt++){
-      if(attempt)await new Promise(resolve=>setTimeout(resolve,1500*attempt));
-      if(signal.aborted)throw Error('Paused');
-      const request=new AbortController(), cancel=()=>request.abort();
-      signal.addEventListener('abort',cancel);
-      const timer=setTimeout(cancel,30000);
-      try{
-        const r=await fetch('https://overpass.private.coffee/api/interpreter',{method:'POST',body:new URLSearchParams({data:query}),signal:request.signal,referrerPolicy:'origin'});
-        if(!r.ok)throw Error('Features HTTP '+r.status);
-        data=await r.json();
-        if(data.remark||!Array.isArray(data.elements))throw Error('Incomplete feature data');
-        break;
-      }catch(e){
-        if(signal.aborted||attempt===2||String(e).includes('429'))throw e;
-      }finally{clearTimeout(timer);signal.removeEventListener('abort',cancel)}
-    }
-    const items=data.elements.map(e=>{
-      const t=e.tags||{};
-      return [e.type==='node'?'label':t.highway||(t.waterway?'river':'lake'),t.name||'',
-        (e.geometry||[e]).map(p=>p?[p.lat,p.lon]:null)];
-    });
-    return new Response(JSON.stringify(items),{headers:{'Content-Type':'application/json'}});
-  }
   async function decode(blob){
     const img=new Image(), url=URL.createObjectURL(blob);
     try{
@@ -121,47 +94,73 @@ const topo = (() => {
       return img;
     }finally{URL.revokeObjectURL(url)}
   }
-  async function download(k){
-    const [z,x,y]=k.split('/').map(Number);
-    const abort=new AbortController(), timer=setTimeout(()=>abort.abort(),z===11?98000:20000);
-    const cancel=()=>abort.abort();
-    controller.signal.addEventListener('abort',cancel);
+  async function storeTile(k,response){
+    await cache.put(prefix+k,response);
+    saved.add(k);update();
+  }
+  async function terrain(k,signal){
+    const ac=new AbortController(), cancel=()=>ac.abort();
+    signal.addEventListener('abort',cancel);
+    const timer=setTimeout(cancel,20000);
     try{
-      let response;
-      if(z===11)response=await osm(x,y,abort.signal);
-      else{
-        const r=await fetch('https://s3.amazonaws.com/elevation-tiles-prod/terrarium/'+k+'.png',{signal:abort.signal,referrerPolicy:'no-referrer'});
-        if(!r.ok)throw Error('Terrain HTTP '+r.status);
-        const blob=await r.blob();await decode(blob);response=new Response(blob);
-      }
-      await cache.put(prefix+k,response);
-      saved.add(k);update();
-    }finally{clearTimeout(timer);controller.signal.removeEventListener('abort',cancel)}
+      const r=await fetch('https://s3.amazonaws.com/elevation-tiles-prod/terrarium/'+k+'.png',{signal:ac.signal,referrerPolicy:'no-referrer'});
+      if(!r.ok)throw Error('Terrain HTTP '+r.status);
+      const blob=await r.blob();await decode(blob);await storeTile(k,new Response(blob));
+    }finally{clearTimeout(timer);signal.removeEventListener('abort',cancel)}
   }
   save.onclick=async()=>{
     if(running){controller.abort();return}
     running=true;controller=new AbortController();update();
+    const signal=controller.signal;
     navigator.storage?.persist?.().catch(()=>{});
-    info.textContent='Downloading maps. Keep this screen open.';
-    let error='';
-    async function worker(queue,delay){
-      let failures=0;
-      while(queue.length&&!controller.signal.aborted){
-        const k=queue.shift();
-        try{await download(k);failures=0}
-        catch(e){
-          if(controller.signal.aborted)return;
-          error=e.name==='QuotaExceededError'?'Storage full':(features(k)?'Features':'Terrain')+' unavailable';
-          if(e.name==='QuotaExceededError'||++failures>=3||String(e).includes('429'))return;
-        }
-        if(delay&&queue.length)await new Promise(resolve=>setTimeout(resolve,delay));
-      }
+    let failure='',retrying=false,stage='Reading the feature index',last=Date.now();
+    function progress(){
+      const remaining=plan.filter(k=>!ready(k)).length;
+      const seconds=Math.floor((Date.now()-last)/1000);
+      info.textContent=(retrying?'Retrying missing areas':stage)+' · '+remaining+' left'+(seconds>=5?' · Waiting '+seconds+' s':'')+'. Keep this screen open.';
     }
-    const missing=plan.filter(k=>!saved.has(k)), tiles=missing.filter(k=>!features(k)).sort((a,b)=>parseInt(a)-parseInt(b));
-    await Promise.all([worker(tiles,0),worker(tiles,0),worker(missing.filter(features),1200)]);
-    running=false;update();redraw();
-    info.textContent=plan.every(k=>saved.has(k))?'Download complete. Reopen in aeroplane mode to check.':
-      (controller.signal.aborted?'Paused':error)+'. Saved progress retained. Resume when ready.';
+    progress();
+    const timer=setInterval(progress,1000);
+    function problem(e){
+      if(signal.aborted)return;
+      if(e.name==='QuotaExceededError')failure='Storage full';
+      else if(!navigator.onLine)failure='Offline';
+      else if(String(e).includes('429'))failure='Server is busy. Try later';
+      else if(String(e).includes('archive updated'))failure='Map archive updated';
+      if(failure)controller.abort();
+    }
+    async function workers(jobs,n){
+      async function run(){
+        while(jobs.length&&!signal.aborted){
+          const task=jobs.shift();
+          try{await task(storeTile);last=Date.now()}
+          catch(e){problem(e)}
+        }
+      }
+      await Promise.all(Array.from({length:n},run));
+    }
+    try{
+      for(let pass=0;pass<2&&!signal.aborted;pass++){
+        const missing=plan.filter(k=>!ready(k));
+        if(!missing.length)break;
+        retrying=pass===1;
+        const detail=missing.filter(features);
+        const base=missing.filter(k=>!features(k)).map(k=>()=>terrain(k,signal));
+        async function fetchFeatures(){
+          if(!detail.length){stage='Saving terrain';return}
+          try{
+            const jobs=await featureReader(signal)(detail);
+            stage='Saving maps';progress();
+            await workers(jobs,3);
+          }catch(e){problem(e)}
+        }
+        await Promise.all([workers(base,2),fetchFeatures()]);
+      }
+    }finally{
+      clearInterval(timer);running=false;update();redraw();
+      info.textContent=plan.every(ready)?'Download complete. Reopen in aeroplane mode to check.':
+        (failure||(signal.aborted?'Paused':'Some areas are missing'))+'. Progress saved. Resume to download only missing areas.';
+    }
   };
 
   // Terrarium RGB metres. Bilinear sampling keeps contours smooth when zoomed in.
@@ -208,10 +207,10 @@ const topo = (() => {
     cache.match(prefix+k).then(async r=>{
       if(!r)throw Error('Missing tile');
       const [z,,y]=k.split('/').map(Number);
-      const tile=z===11?await r.json():await relief(await r.blob(),z,y);
+      const tile=(z===11||z===14)?await r.json():await relief(await r.blob(),z,y);
       if(id!==generation)return;
       loaded.set(k,tile);
-      if(loaded.size>48){
+      if(loaded.size>72){
         const oldest=loaded.keys().next().value, old=loaded.get(oldest);
         if(old.c)old.c.width=old.c.height=0;
         loaded.delete(oldest);
@@ -224,10 +223,10 @@ const topo = (() => {
     const status=$('coverage');
     if(!saved.size){status.textContent='Route only · Download offline maps below.';return}
     const z=scale*size(12)>=165?12:scale*size(10)>=150?10:8;
-    const names=[], contours=[], occupied=new Set();
+    const names=[], contours=[], occupied=[];
     function layer(level){
       const side=size(level), width=side*scale;
-      if(width<Math.min(145,w/6))return 'Zoom in';
+      if(width<(level===14?Math.max(w/6,h/5):Math.min(145,w/6)))return 'Zoom in';
       const x0=Math.floor((world()/2+center[0]-w/2/scale)/side);
       const y0=Math.floor((world()/2-center[1]-h/2/scale)/side);
       let total=0,shown=0,waiting=false;
@@ -235,10 +234,12 @@ const topo = (() => {
         const [u,v]=screen([side*x-world()/2,world()/2-side*y]);
         if(u>=w||v>=h)continue;
         total++;
-        const k=keyOf(level,x,y), tile=loaded.get(k);
+        let k=keyOf(level,x,y);
+        if(level===14&&saved.has(legacy(k)))k=legacy(k);
+        const tile=loaded.get(k);
         if(!tile){if(saved.has(k)){request(k);waiting=true}continue}
         loaded.delete(k);loaded.set(k,tile);shown++;
-        if(level!==11){
+        if(level!==14){
           g.drawImage(tile.c,u,v,width+.5,width+.5);
           if(width>550)for(const [a,b,m] of tile.labels)contours.push([u+a*width,v+b*width,m+' m']);
           continue;
@@ -270,15 +271,16 @@ const topo = (() => {
       }
       return waiting?'Loading':shown===total?'Saved':shown?'Partial':'Missing';
     }
-    const terrain=layer(z), detail=z===12?layer(11):'Zoom in';
+    const terrain=layer(z), detail=z===12?layer(14):'Zoom in';
     g.save();g.textAlign='center';g.lineWidth=3;g.strokeStyle='#fffef4';
     const seen=new Set();
-    for(const [x,y,name,priority,water] of names.sort((a,b)=>a[3]-b[3]).concat(contours)){
-      if(y<24||y>h-28||x<20||x>w-20||seen.has(name)&&priority!==undefined)continue;
-      const cell=Math.floor(x/95)+','+Math.floor(y/42);
-      if(occupied.has(cell)||priority===undefined&&seen.has(name))continue;
-      occupied.add(cell);seen.add(name);
+    for(const [anchor,y,name,priority,water] of names.sort((a,b)=>a[3]-b[3]).concat(contours)){
+      if(y<24||y>h-28||anchor<0||anchor>w||seen.has(name))continue;
       g.font=priority===0?'bold 12px system-ui':'11px system-ui';
+      const half=Math.min(55,g.measureText(name).width/2);
+      const x=Math.max(half+4,Math.min(w-half-4,anchor));
+      if(occupied.some(([a,b,d])=>Math.abs(y-b)<20&&Math.abs(x-a)<half+d+6))continue;
+      occupied.push([x,y,half]);seen.add(name);
       g.fillStyle=water?'#13587e':priority===undefined?'#795738':'#344238';
       g.strokeText(name,x,y,110);g.fillText(name,x,y,110);
     }
